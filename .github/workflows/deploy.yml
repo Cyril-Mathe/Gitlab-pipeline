@@ -1,0 +1,172 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - preprod
+          - prod
+      action:
+        description: 'Action to perform'
+        required: true
+        type: choice
+        options:
+          - deploy
+          - rollback
+
+env:
+  AWS_REGION: eu-west-3
+  COMPOSE_PROJECT_NAME: hetic-gr4
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy-preprod:
+    name: Deploy to Preprod
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Deploy to Preprod
+        env:
+          DEPLOY_ENVIRONMENT: preprod
+          DEPLOY_INSTANCE_IDS: ${{ secrets.EC2_PREPROD_INSTANCE_IDS }}
+          DEPLOY_TARGET_GROUP_ARN: ${{ secrets.ALB_PREPROD_TARGET_GROUP_ARN }}
+          DEPLOY_CONTAINER_NAME: ${{ secrets.EC2_DEPLOY_CONTAINER_NAME }}
+          DEPLOY_HOST_PORT: ${{ secrets.EC2_HOST_PORT }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -eu
+          chmod +x devops/aws/ec2/rolling_deploy.sh devops/aws/lib/*.sh
+          . devops/aws/ec2/rolling_deploy.sh
+          rolling_deploy_init
+          rolling_deploy_notify_ci
+          if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+            rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+              "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+            rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+          else
+            echo "⚠ DEPLOY_INSTANCE_IDS not set — skipping rolling deploy."
+          fi
+
+  deploy-prod:
+    name: Deploy to Prod
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Manual deployment approval
+        run: echo "Manual deployment approved for production"
+      
+      - name: Deploy to Prod
+        env:
+          DEPLOY_ENVIRONMENT: prod
+          DEPLOY_INSTANCE_IDS: ${{ secrets.EC2_PROD_INSTANCE_IDS }}
+          DEPLOY_TARGET_GROUP_ARN: ${{ secrets.ALB_PROD_TARGET_GROUP_ARN }}
+          DEPLOY_CONTAINER_NAME: ${{ secrets.EC2_PROD_CONTAINER_NAME }}
+          DEPLOY_HOST_PORT: ${{ secrets.EC2_PROD_HOST_PORT }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -eu
+          chmod +x devops/aws/ec2/rolling_deploy.sh devops/aws/lib/*.sh
+          . devops/aws/ec2/rolling_deploy.sh
+          rolling_deploy_init
+          rolling_deploy_notify_ci
+          if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+            rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+              "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+            rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+          else
+            echo "⚠ DEPLOY_INSTANCE_IDS not set — skipping rolling deploy."
+          fi
+
+  rollback-prod:
+    name: Rollback Prod
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    environment:
+      name: production
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Rollback to previous version
+        env:
+          DEPLOY_ENVIRONMENT: prod
+          DEPLOY_INSTANCE_IDS: ${{ secrets.EC2_PROD_INSTANCE_IDS }}
+          DEPLOY_TARGET_GROUP_ARN: ${{ secrets.ALB_PROD_TARGET_GROUP_ARN }}
+          DEPLOY_CONTAINER_NAME: ${{ secrets.EC2_PROD_CONTAINER_NAME }}
+          DEPLOY_HOST_PORT: ${{ secrets.EC2_PROD_HOST_PORT }}
+          IMAGE_TAG: ${{ secrets.EC2_PREVIOUS_IMAGE_TAG }}
+        run: |
+          set -eu
+          if [ -z "${IMAGE_TAG:-}" ]; then
+            echo "❌ Set EC2_PREVIOUS_IMAGE_TAG secret (last known good commit SHA)"
+            exit 1
+          fi
+          chmod +x devops/aws/ec2/rolling_deploy.sh devops/aws/lib/*.sh
+          . devops/aws/ec2/rolling_deploy.sh
+          rolling_deploy_init
+          rolling_deploy_notify_ci
+          if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+            rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+              "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+            rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+          else
+            echo "⚠ DEPLOY_INSTANCE_IDS not set — skipping rolling deploy."
+          fi

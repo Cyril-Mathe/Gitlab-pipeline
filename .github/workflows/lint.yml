@@ -1,0 +1,130 @@
+name: Lint
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+      - dev
+
+jobs:
+  compose:
+    name: Lint Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Validate docker-compose.yml
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          echo "✓ docker-compose.yml is valid"
+
+  hadolint:
+    name: Lint Dockerfiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/backend/Dockerfile.backend.dev
+          failure-threshold: warning
+      
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/backend/Dockerfile.backend.prod
+          failure-threshold: warning
+      
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/frontend/Dockerfile.frontend.dev
+          failure-threshold: warning
+      
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/frontend/Dockerfile.frontend.prod
+          failure-threshold: warning
+      
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/nginx/Dockerfile.nginx.dev
+          failure-threshold: warning
+      
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/nginx/Dockerfile.nginx.prod
+          failure-threshold: warning
+
+  yaml:
+    name: Lint YAML
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: ibiqlik/action-yamllint@v3
+        with:
+          config_file: .yamllint.yml
+          file_or_dir: |
+            docker-compose.yml
+            .github/workflows
+
+  shell:
+    name: Lint Shell Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: ludeeus/action-shellcheck@master
+        with:
+          severity: warning
+          scandir: |
+            devops/ci/scripts
+            devops/aws/lib
+            devops/aws/ec2
+            devops/aws/s3
+            devops/aws/cloudwatch
+            devops/aws/ecr
+
+  backend:
+    name: Lint Backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: backend/pnpm-lock.yaml
+      
+      - run: corepack enable
+      
+      - run: cd backend && pnpm install --frozen-lockfile
+      
+      - run: |
+          cd backend
+          node --check db.js
+          node --check server.js
+          node -e "require('express'); require('pg'); console.log('✓ backend deps OK')"
+
+  eslint:
+    name: Lint Frontend (ESLint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      
+      - run: corepack enable
+      
+      - run: cd frontend && pnpm install --frozen-lockfile
+      
+      - run: cd frontend && pnpm exec eslint .

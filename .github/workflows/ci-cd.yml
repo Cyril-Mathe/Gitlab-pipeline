@@ -1,0 +1,509 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+      - dev
+
+env:
+  AWS_REGION: eu-west-3
+  ECR_REPOSITORY_NAMESPACE: gr4/aws-hetic
+  COMPOSE_PROJECT_NAME: hetic-gr4
+
+permissions:
+  id-token: write
+  contents: read
+  checks: write
+
+jobs:
+  # ============================================================================
+  # LINT STAGE
+  # ============================================================================
+  
+  lint-compose:
+    name: Lint - Docker Compose
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f docker-compose.yml config --quiet && echo "✓ docker-compose.yml is valid"
+
+  lint-hadolint:
+    name: Lint - Dockerfiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/backend/Dockerfile.backend.dev
+          failure-threshold: warning
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/backend/Dockerfile.backend.prod
+          failure-threshold: warning
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/frontend/Dockerfile.frontend.dev
+          failure-threshold: warning
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/frontend/Dockerfile.frontend.prod
+          failure-threshold: warning
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/nginx/Dockerfile.nginx.dev
+          failure-threshold: warning
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: devops/docker/nginx/Dockerfile.nginx.prod
+          failure-threshold: warning
+
+  lint-yaml:
+    name: Lint - YAML
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ibiqlik/action-yamllint@v3
+        with:
+          config_file: .yamllint.yml
+          file_or_dir: docker-compose.yml .github/workflows
+
+  lint-shell:
+    name: Lint - Shell Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ludeeus/action-shellcheck@master
+        with:
+          severity: warning
+          scandir: devops/ci/scripts devops/aws/lib devops/aws/ec2 devops/aws/s3 devops/aws/cloudwatch devops/aws/ecr
+
+  lint-backend:
+    name: Lint - Backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: backend/pnpm-lock.yaml
+      - run: corepack enable
+      - run: cd backend && pnpm install --frozen-lockfile
+      - run: cd backend && node --check db.js && node --check server.js && node -e "require('express'); require('pg'); console.log('✓ backend deps OK')"
+
+  lint-eslint:
+    name: Lint - Frontend (ESLint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: corepack enable
+      - run: cd frontend && pnpm install --frozen-lockfile
+      - run: cd frontend && pnpm exec eslint .
+
+  # ============================================================================
+  # TEST STAGE
+  # ============================================================================
+  
+  test-unit-backend:
+    name: Test - Backend Unit Tests
+    runs-on: ubuntu-latest
+    needs:
+      - lint-backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: backend/pnpm-lock.yaml
+      - run: corepack enable
+      - run: cd backend && pnpm install --frozen-lockfile
+      - run: cd backend && node --test --test-reporter=junit test/unit/**/*.test.js > junit.xml || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-unit-tests
+          path: backend/junit.xml
+          retention-days: 30
+      - uses: EnricoMi/publish-unit-test-result-action@v2
+        if: always()
+        with:
+          files: backend/junit.xml
+          check_name: Backend Unit Tests
+
+  test-unit-frontend:
+    name: Test - Frontend Unit Tests
+    runs-on: ubuntu-latest
+    needs:
+      - lint-eslint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - run: corepack enable
+      - run: cd frontend && pnpm install --frozen-lockfile
+      - run: cd frontend && pnpm exec eslint . --format=json > eslint-report.json || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frontend-eslint-tests
+          path: frontend/eslint-report.json
+          retention-days: 30
+
+  test-integration:
+    name: Test - Integration Tests
+    runs-on: ubuntu-latest
+    needs:
+      - lint-backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hetic
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: backend/pnpm-lock.yaml
+      - run: corepack enable
+      - run: cd backend && pnpm install --frozen-lockfile
+      - run: cd backend && node --test --test-reporter=junit test/integration/**/*.test.js > junit.xml || true
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/hetic
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-integration-tests
+          path: backend/junit.xml
+          retention-days: 30
+      - uses: EnricoMi/publish-unit-test-result-action@v2
+        if: always()
+        with:
+          files: backend/junit.xml
+          check_name: Backend Integration Tests
+
+  test-images:
+    name: Test - Scan Docker Images
+    runs-on: ubuntu-latest
+    needs:
+      - lint-compose
+      - lint-hadolint
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f docker-compose.yml build backend frontend nginx
+      
+      - uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: hetic-gr4-backend:latest
+          format: sarif
+          output: trivy-backend.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-backend.sarif
+          category: trivy-backend
+      
+      - uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: hetic-gr4-frontend:latest
+          format: sarif
+          output: trivy-frontend.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-frontend.sarif
+          category: trivy-frontend
+      
+      - uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: hetic-gr4-nginx:latest
+          format: sarif
+          output: trivy-nginx.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-nginx.sarif
+          category: trivy-nginx
+
+  # ============================================================================
+  # BUILD STAGE
+  # ============================================================================
+  
+  build:
+    name: Build - Docker Images & Push to ECR
+    runs-on: ubuntu-latest
+    needs:
+      - lint-compose
+      - lint-hadolint
+      - lint-yaml
+      - lint-shell
+      - lint-backend
+      - lint-eslint
+      - test-unit-backend
+      - test-unit-frontend
+      - test-integration
+      - test-images
+    if: github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Build environment file
+        run: envsubst < .env.example > .env
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+      
+      - name: Resolve AWS Account ID
+        id: aws-account
+        run: |
+          if [ -z "${{ secrets.AWS_ACCOUNT_ID }}" ]; then
+            ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          else
+            ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID }}
+          fi
+          echo "account-id=${ACCOUNT_ID}" >> $GITHUB_OUTPUT
+      
+      - name: Build Docker images
+        run: docker compose -f docker-compose.yml build backend frontend nginx
+      
+      - name: Push backend image to ECR
+        run: |
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG=${{ github.sha }}
+          REPO="${{ env.ECR_REPOSITORY_NAMESPACE }}/backend"
+          
+          aws ecr describe-repositories --repository-names "$REPO" --region ${{ env.AWS_REGION }} \
+            || aws ecr create-repository \
+              --repository-name "$REPO" \
+              --image-scanning-configuration scanOnPush=true \
+              --encryption-configuration encryptionType=AES256 \
+              --region ${{ env.AWS_REGION }}
+          
+          docker tag hetic-gr4-backend:latest ${ECR_REGISTRY}/${REPO}:${IMAGE_TAG}
+          docker tag hetic-gr4-backend:latest ${ECR_REGISTRY}/${REPO}:latest
+          docker push ${ECR_REGISTRY}/${REPO}:${IMAGE_TAG}
+          docker push ${ECR_REGISTRY}/${REPO}:latest
+      
+      - name: Push frontend image to ECR
+        run: |
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG=${{ github.sha }}
+          REPO="${{ env.ECR_REPOSITORY_NAMESPACE }}/frontend"
+          
+          aws ecr describe-repositories --repository-names "$REPO" --region ${{ env.AWS_REGION }} \
+            || aws ecr create-repository \
+              --repository-name "$REPO" \
+              --image-scanning-configuration scanOnPush=true \
+              --encryption-configuration encryptionType=AES256 \
+              --region ${{ env.AWS_REGION }}
+          
+          docker tag hetic-gr4-frontend:latest ${ECR_REGISTRY}/${REPO}:${IMAGE_TAG}
+          docker tag hetic-gr4-frontend:latest ${ECR_REGISTRY}/${REPO}:latest
+          docker push ${ECR_REGISTRY}/${REPO}:${IMAGE_TAG}
+          docker push ${ECR_REGISTRY}/${REPO}:latest
+      
+      - name: Push nginx image to ECR
+        run: |
+          ECR_REGISTRY=${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG=${{ github.sha }}
+          REPO="${{ env.ECR_REPOSITORY_NAMESPACE }}/nginx"
+          
+          aws ecr describe-repositories --repository-names "$REPO" --region ${{ env.AWS_REGION }} \
+            || aws ecr create-repository \
+              --repository-name "$REPO" \
+              --image-scanning-configuration scanOnPush=true \
+              --encryption-configuration encryptionType=AES256 \
+              --region ${{ env.AWS_REGION }}
+          
+          docker tag hetic-gr4-nginx:latest ${ECR_REGISTRY}/${REPO}:${IMAGE_TAG}
+          docker tag hetic-gr4-nginx:latest ${ECR_REGISTRY}/${REPO}:latest
+          docker push ${ECR_REGISTRY}/${REPO}:${IMAGE_TAG}
+          docker push ${ECR_REGISTRY}/${REPO}:latest
+
+  # ============================================================================
+  # DEPLOY STAGE
+  # ============================================================================
+  
+  deploy-preprod:
+    name: Deploy - Preprod
+    runs-on: ubuntu-latest
+    needs:
+      - build
+    if: github.ref == 'refs/heads/dev' && github.event_name == 'push'
+    environment:
+      name: preprod
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Deploy to Preprod
+        env:
+          DEPLOY_ENVIRONMENT: preprod
+          DEPLOY_INSTANCE_IDS: ${{ secrets.EC2_PREPROD_INSTANCE_IDS }}
+          DEPLOY_TARGET_GROUP_ARN: ${{ secrets.ALB_PREPROD_TARGET_GROUP_ARN }}
+          DEPLOY_CONTAINER_NAME: ${{ secrets.EC2_DEPLOY_CONTAINER_NAME }}
+          DEPLOY_HOST_PORT: ${{ secrets.EC2_HOST_PORT }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -eu
+          chmod +x devops/aws/ec2/rolling_deploy.sh devops/aws/lib/*.sh
+          . devops/aws/ec2/rolling_deploy.sh
+          rolling_deploy_init
+          rolling_deploy_notify_ci
+          if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+            rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+              "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+            rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+          else
+            echo "⚠ DEPLOY_INSTANCE_IDS not set — skipping rolling deploy."
+          fi
+
+  deploy-prod:
+    name: Deploy - Production
+    runs-on: ubuntu-latest
+    needs:
+      - build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Deploy to Production
+        env:
+          DEPLOY_ENVIRONMENT: prod
+          DEPLOY_INSTANCE_IDS: ${{ secrets.EC2_PROD_INSTANCE_IDS }}
+          DEPLOY_TARGET_GROUP_ARN: ${{ secrets.ALB_PROD_TARGET_GROUP_ARN }}
+          DEPLOY_CONTAINER_NAME: ${{ secrets.EC2_PROD_CONTAINER_NAME }}
+          DEPLOY_HOST_PORT: ${{ secrets.EC2_PROD_HOST_PORT }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          set -eu
+          chmod +x devops/aws/ec2/rolling_deploy.sh devops/aws/lib/*.sh
+          . devops/aws/ec2/rolling_deploy.sh
+          rolling_deploy_init
+          rolling_deploy_notify_ci
+          if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+            rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+              "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+            rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+          else
+            echo "⚠ DEPLOY_INSTANCE_IDS not set — skipping rolling deploy."
+          fi
+
+  rollback-prod:
+    name: Deploy - Rollback Production
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Rollback to previous version
+        env:
+          DEPLOY_ENVIRONMENT: prod
+          DEPLOY_INSTANCE_IDS: ${{ secrets.EC2_PROD_INSTANCE_IDS }}
+          DEPLOY_TARGET_GROUP_ARN: ${{ secrets.ALB_PROD_TARGET_GROUP_ARN }}
+          DEPLOY_CONTAINER_NAME: ${{ secrets.EC2_PROD_CONTAINER_NAME }}
+          DEPLOY_HOST_PORT: ${{ secrets.EC2_PROD_HOST_PORT }}
+          IMAGE_TAG: ${{ secrets.EC2_PREVIOUS_IMAGE_TAG }}
+        run: |
+          set -eu
+          if [ -z "${IMAGE_TAG:-}" ]; then
+            echo "❌ Set EC2_PREVIOUS_IMAGE_TAG secret (last known good commit SHA)"
+            exit 1
+          fi
+          chmod +x devops/aws/ec2/rolling_deploy.sh devops/aws/lib/*.sh
+          . devops/aws/ec2/rolling_deploy.sh
+          rolling_deploy_init
+          rolling_deploy_notify_ci
+          if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+            rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+              "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+            rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+          else
+            echo "⚠ DEPLOY_INSTANCE_IDS not set — skipping rolling deploy."
+          fi

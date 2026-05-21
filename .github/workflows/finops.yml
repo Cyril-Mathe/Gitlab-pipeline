@@ -1,0 +1,88 @@
+name: FinOps Cleanup
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run mode (no deletion)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      confirm:
+        description: 'Confirmation token for real execution'
+        required: false
+        type: string
+
+env:
+  AWS_REGION: eu-west-3
+  ECR_REPOSITORY_NAMESPACE: gr4/aws-hetic
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  finops-cleanup:
+    name: FinOps Cleanup
+    runs-on: ubuntu-latest
+    if: |
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') &&
+      (github.event_name == 'workflow_dispatch')
+    environment:
+      name: finops
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+        if: secrets.AWS_ROLE_ARN != ''
+      
+      - name: Configure AWS credentials (Static)
+        run: |
+          echo "AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}" >> $GITHUB_ENV
+          echo "AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}" >> $GITHUB_ENV
+        if: secrets.AWS_ACCESS_KEY_ID != ''
+      
+      - name: Run FinOps cleanup
+        env:
+          FINOPS_DRY_RUN: ${{ github.event.inputs.dry_run || 'true' }}
+          FINOPS_CONFIRM: ${{ github.event.inputs.confirm }}
+          FINOPS_ECR_KEEP_COUNT: ${{ secrets.FINOPS_ECR_KEEP_COUNT || '10' }}
+          FINOPS_ECR_DELETE_UNTAGGED: ${{ secrets.FINOPS_ECR_DELETE_UNTAGGED || 'true' }}
+          FINOPS_S3_RETENTION_DAYS: ${{ secrets.FINOPS_S3_RETENTION_DAYS || '30' }}
+          FINOPS_S3_ENVIRONMENTS: ${{ secrets.FINOPS_S3_ENVIRONMENTS || 'preprod,prod' }}
+          FINOPS_LOG_RETENTION_DAYS: ${{ secrets.FINOPS_LOG_RETENTION_DAYS || '14' }}
+          S3_LOG_BUCKET: ${{ secrets.S3_LOG_BUCKET }}
+          CI_CLOUDWATCH_LOG_GROUP: ${{ secrets.CI_CLOUDWATCH_LOG_GROUP }}
+        run: |
+          set -eu
+          chmod +x \
+            devops/aws/finops-cleanup.sh \
+            devops/aws/ecr/prune_image.sh \
+            devops/aws/s3/prune_logs.sh \
+            devops/aws/cloudwatch/logs_retention.sh \
+            devops/aws/lib/*.sh
+          
+          sh devops/aws/finops-cleanup.sh \
+            dry_run="${FINOPS_DRY_RUN}" \
+            confirm="${FINOPS_CONFIRM}" \
+            aws_region="${AWS_REGION}" \
+            ecr_repository_namespace="${ECR_REPOSITORY_NAMESPACE}" \
+            ecr_keep_count="${FINOPS_ECR_KEEP_COUNT}" \
+            ecr_delete_untagged="${FINOPS_ECR_DELETE_UNTAGGED}" \
+            s3_bucket="${S3_LOG_BUCKET:-}" \
+            s3_retention_days="${FINOPS_S3_RETENTION_DAYS}" \
+            s3_environments="${FINOPS_S3_ENVIRONMENTS}" \
+            cloudwatch_log_group="${CI_CLOUDWATCH_LOG_GROUP}" \
+            cloudwatch_retention_days="${FINOPS_LOG_RETENTION_DAYS}"

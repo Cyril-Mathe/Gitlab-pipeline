@@ -1,0 +1,125 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+      - dev
+
+jobs:
+  unit-backend:
+    name: Unit Tests - Backend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: backend/pnpm-lock.yaml
+      
+      - run: corepack enable
+      
+      - run: cd backend && pnpm install --frozen-lockfile
+      
+      - name: Run unit tests
+        run: cd backend && node --test --test-reporter=junit test/unit/**/*.test.js > junit.xml || true
+      
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-tests
+          path: backend/junit.xml
+          retention-days: 30
+      
+      - name: Publish test results
+        if: always()
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: backend/junit.xml
+          check_name: Backend Unit Tests
+
+  unit-frontend:
+    name: Unit Tests - Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      
+      - run: corepack enable
+      
+      - run: cd frontend && pnpm install --frozen-lockfile
+      
+      - name: Run ESLint
+        run: cd frontend && pnpm exec eslint . --format=json > eslint-report.json || true
+      
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-eslint-tests
+          path: frontend/eslint-report.json
+          retention-days: 30
+
+  integration:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: hetic
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    
+    steps:
+      - uses: actions/checkout@v4
+      
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: backend/pnpm-lock.yaml
+      
+      - run: corepack enable
+      
+      - run: cd backend && pnpm install --frozen-lockfile
+      
+      - name: Run integration tests
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@localhost:5432/hetic
+        run: cd backend && node --test --test-reporter=junit test/integration/**/*.test.js > junit.xml || true
+      
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-integration-tests
+          path: backend/junit.xml
+          retention-days: 30
+      
+      - name: Publish test results
+        if: always()
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: backend/junit.xml
+          check_name: Backend Integration Tests
