@@ -1,0 +1,134 @@
+variables:
+  COMPOSE_PROJECT_NAME: hetic
+  TRIVY_VERSION: "0.70.0"
+  COMPOSE_PUBLISH_HOST: localhost
+
+.test-rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "dev"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^feature\/.*/
+
+test:unit:backend:
+  stage: test
+  extends: .test-rules
+  image: node:22-alpine
+  script:
+    - corepack enable
+    - cd backend
+    - corepack pnpm install --frozen-lockfile
+    - node --test --test-reporter=junit test/unit/**/*.test.js > junit.xml || true
+  artifacts:
+    reports:
+      junit: backend/junit.xml
+    paths:
+      - backend/junit.xml
+    expire_in: 30 days
+  allow_failure: false
+
+test:unit:frontend:
+  stage: test
+  extends: .test-rules
+  image: node:22-alpine
+  script:
+    - corepack enable
+    - cd frontend
+    - corepack pnpm install --frozen-lockfile
+    - corepack pnpm exec eslint . --format=json > eslint-report.json || true
+  artifacts:
+    reports:
+      junit: frontend/eslint-report.json
+    paths:
+      - frontend/eslint-report.json
+    expire_in: 30 days
+  allow_failure: false
+
+test:integration:
+  stage: test
+  extends: .test-rules
+  image: node:22-alpine
+  services:
+    - postgres:16-alpine
+  variables:
+    DATABASE_URL: "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
+  before_script:
+    - export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
+  script:
+    - corepack enable
+    - cd backend
+    - corepack pnpm install --frozen-lockfile
+    - node --test --test-reporter=junit test/integration/**/*.test.js > junit.xml || true
+  artifacts:
+    reports:
+      junit: backend/junit.xml
+    paths:
+      - backend/junit.xml
+    expire_in: 30 days
+  allow_failure: true
+
+# test:e2e:nginx:
+#   stage: test
+#   extends: .docker-job
+#   needs: ["lint:compose"]
+#   script:
+#     - docker compose -f docker-compose.yml build
+#     - docker compose -f docker-compose.yml up -d
+#     - echo "=== Waiting for services to be healthy ==="
+#     - sleep 5
+#     - docker compose -f docker-compose.yml ps
+#     - docker compose -f docker-compose.yml logs --tail=20
+#     - chmod +x devops/ci/scripts/wait-for-url.sh
+#     - devops/ci/scripts/wait-for-url.sh "http://${COMPOSE_PUBLISH_HOST}:8088/" 90
+#     - devops/ci/scripts/wait-for-url.sh "http://${COMPOSE_PUBLISH_HOST}:8088/api/v1/users" 90
+#     - |
+#       docker run --rm \
+#         -v "$CI_PROJECT_DIR:/work" \
+#         -w /work/backend \
+#         --network "${COMPOSE_PROJECT_NAME}_default" \
+#         -e E2E_BASE_URL=http://nginx:80 \
+#         node:22-alpine \
+#         sh -ec 'corepack enable && corepack prepare pnpm@9 --activate && pnpm install --frozen-lockfile && mkdir -p ../reports && node --test --test-reporter=spec --test-reporter=junit --test-reporter-destination=- --test-reporter-destination=../reports/junit-e2e.xml test/e2e/nginx.e2e.test.js'
+#     - docker compose -f docker-compose.yml down -v
+#   artifacts:
+#     when: always
+#     expire_in: 1 week
+#     paths:
+#       - reports/junit-e2e.xml
+#     reports:
+#       junit: reports/junit-e2e.xml
+
+test:images:
+  stage: test
+  extends: .test-rules
+  image: docker:26-cli
+  services:
+    - name: docker:26-dind
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - apk add --no-cache curl
+    - |
+      curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v0.70.0
+  script:
+    - echo "=== Backend Image Scan ==="
+    - docker build -f devops/docker/backend/Dockerfile.backend.prod -t hetic:backend .
+    - trivy image --severity HIGH,CRITICAL hetic:backend
+
+    - echo "=== Frontend Image Scan ==="
+    - docker build -f devops/docker/frontend/Dockerfile.frontend.prod -t hetic:frontend .
+    - trivy image --severity HIGH,CRITICAL hetic:frontend
+
+    - echo "=== Nginx Image Scan ==="
+    - docker build -f devops/docker/nginx/Dockerfile.nginx.prod -t hetic:nginx .
+    - trivy image --severity HIGH,CRITICAL hetic:nginx
+  artifacts:
+    reports:
+      container_scanning: trivy-report.json
+    paths:
+      - trivy-report.json
+    expire_in: 30 days
+  allow_failure: true

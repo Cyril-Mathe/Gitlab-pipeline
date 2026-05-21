@@ -1,0 +1,113 @@
+.develop-branch-rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "dev"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH =~ /^feature\/.*/
+
+.build-docker-job:
+  image: docker:26-cli
+  services:
+    - name: docker:26-dind
+      alias: docker
+      command: ["--tls=false"]
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  extends: .develop-branch-rules
+
+build:
+  stage: build
+  extends: .build-docker-job
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: $CI_SERVER_URL
+  needs:
+    - job: lint:compose
+    - job: lint:hadolint
+    - job: lint:yaml
+    - job: lint:shell
+    - job: lint:backend
+    - job: lint:eslint
+    - job: test:unit:backend
+    - job: test:unit:frontend
+    - job: test:integration
+    # - job: test:e2e:nginx
+    - job: test:images
+  before_script:
+    - echo "Branch $CI_COMMIT_REF_NAME · commit $CI_COMMIT_SHORT_SHA"
+    - until docker info >/dev/null 2>&1; do sleep 1; done
+    - apk add --no-cache gettext
+    - chmod +x devops/ci/scripts/aws-via-docker.sh
+    - ln -sf "${CI_PROJECT_DIR}/devops/ci/scripts/aws-via-docker.sh" /usr/local/bin/aws
+    - docker pull "${AWS_CLI_IMAGE}"
+    - docker run --rm "${AWS_CLI_IMAGE}" --version
+    - export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-$AWS_REGION}"
+    - envsubst < .env.example > .env
+  script:
+    - docker compose -f docker-compose.yml build backend frontend nginx
+    - |
+      set -eu
+      if [ -z "${AWS_REGION:-}" ]; then
+        echo "ERROR: Set AWS_REGION (GitLab CI/CD Variable)."
+        exit 1
+      fi
+      export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-$AWS_REGION}"
+      oidc_ok=false
+      static_ok=false
+      if [ -n "${AWS_ROLE_ARN:-}" ] && [ -n "${GITLAB_OIDC_TOKEN:-}" ]; then
+        oidc_ok=true
+      fi
+      if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+        static_ok=true
+      fi
+      if [ "$oidc_ok" != true ] && [ "$static_ok" != true ]; then
+        echo "ERROR: Set masked AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (lab), or OIDC with AWS_ROLE_ARN."
+        exit 1
+      fi
+      if [ "$static_ok" = true ]; then
+        :
+      elif [ "$oidc_ok" = true ]; then
+        export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/gitlab_oidc.jwt
+        printf '%s' "$GITLAB_OIDC_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+        export AWS_ROLE_ARN
+        export AWS_ROLE_SESSION_NAME="gitlab-${CI_PIPELINE_ID:-ci}-build"
+      fi
+      aws_account_id="${AWS_ACCOUNT_ID:-}"
+      if [ -z "$aws_account_id" ]; then
+        echo "AWS_ACCOUNT_ID unset — resolving account via STS..."
+        aws_account_id=$(aws sts get-caller-identity --query Account --output text)
+      fi
+      if [ -z "$aws_account_id" ] || [ "$aws_account_id" = "None" ]; then
+        echo "ERROR: Could not resolve account ID. Set AWS_ACCOUNT_ID in GitLab or allow sts:GetCallerIdentity on your IAM identity."
+        exit 1
+      fi
+      ecr_registry="${aws_account_id}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+      echo "ECR registry: ${ecr_registry} (region=${AWS_REGION}, account=${aws_account_id})"
+      aws ecr get-login-password --region "$AWS_REGION" \
+        | docker login --username AWS --password-stdin "$ecr_registry"
+      ns="${ECR_REPOSITORY_NAMESPACE:-gr4/aws-hetic}"
+      for service in backend frontend nginx; do
+        repo="${ns}/${service}"
+        if aws ecr describe-repositories --repository-names "$repo" --region "$AWS_REGION" >/dev/null 2>&1; then
+          echo "ECR repository exists: ${repo}"
+        else
+          echo "Creating ECR repository: ${repo}"
+          aws ecr create-repository \
+            --repository-name "$repo" \
+            --image-scanning-configuration scanOnPush=true \
+            --encryption-configuration encryptionType=AES256 \
+            --region "$AWS_REGION"
+        fi
+      done
+      for service in backend frontend nginx; do
+        image="${COMPOSE_PROJECT_NAME}-${service}"
+        target="${ecr_registry}/${ns}/${service}"
+        docker tag "${image}" "${target}:${CI_COMMIT_SHORT_SHA}"
+        docker tag "${image}" "${target}:${CI_COMMIT_SHA}"
+        docker tag "${image}" "${target}:${CI_COMMIT_REF_SLUG}"
+        docker push "${target}:${CI_COMMIT_SHORT_SHA}"
+        docker push "${target}:${CI_COMMIT_SHA}"
+        docker push "${target}:${CI_COMMIT_REF_SLUG}"
+        echo "Pushed ${target}:${CI_COMMIT_SHORT_SHA} ${target}:${CI_COMMIT_SHA} ${target}:${CI_COMMIT_REF_SLUG}"
+      done

@@ -1,0 +1,49 @@
+variables:
+  COMPOSE_PROJECT_NAME: hetic-gr4
+  AWS_REGION: "eu-west-3"
+  AWS_CLI_IMAGE: "public.ecr.aws/aws-cli/aws-cli:latest"
+  ECR_REGISTRY: "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+  AWS_DEFAULT_REGION: "eu-west-3"
+  ECR_REPOSITORY_NAMESPACE:
+  CI_CLOUDWATCH_NAMESPACE:
+  CI_CLOUDWATCH_LOG_GROUP:
+  # PREPROD (develop → deploy:preprod auto) — comma-separated instance IDs
+  EC2_PREPROD_INSTANCE_IDS:
+  EC2_PREPROD_INSTANCE_ID: "i-049c69afa511190ad"
+  ALB_PREPROD_TARGET_GROUP_ARN:
+  EC2_DEPLOY_CONTAINER_NAME:
+  EC2_HOST_PORT:
+  # PROD (main → deploy:prod manual) — at least 2 instances for HA + rolling update
+  EC2_PROD_INSTANCE_IDS:
+  EC2_PROD_INSTANCE_ID:
+  ALB_PROD_TARGET_GROUP_ARN:
+  ALB_ARN:
+  EC2_PROD_CONTAINER_NAME:
+  EC2_PROD_HOST_PORT:
+  EC2_PREVIOUS_IMAGE_TAG:
+  S3_LOG_BUCKET:
+  CLOUDWATCH_DASHBOARD_NAME:
+  CLOUDWATCH_ALARM_CPU_THRESHOLD:
+  CLOUDWATCH_ALARM_5XX_THRESHOLD:
+  CLOUDWATCH_ALARM_SNS_TOPIC_ARN:
+  # FinOps cleanup (job finops:cleanup — manual)
+  FINOPS_DRY_RUN:
+  FINOPS_CONFIRM:
+  FINOPS_ECR_KEEP_COUNT:
+  FINOPS_ECR_DELETE_UNTAGGED:
+  FINOPS_S3_RETENTION_DAYS:
+  FINOPS_S3_ENVIRONMENTS:
+  FINOPS_LOG_RETENTION_DAYS:
+
+stages:
+  - lint
+  - test
+  - build
+  - deploy
+
+include:
+  - local: "devops/ci/gitlab/lint.yml"
+  - local: "devops/ci/gitlab/test.yml"
+  - local: "devops/ci/gitlab/build.yml"
+  - local: "devops/ci/gitlab/deploy.yml"
+  - local: "devops/ci/gitlab/finops.yml"

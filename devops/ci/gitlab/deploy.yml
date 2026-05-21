@@ -1,0 +1,130 @@
+.aws-gitlab-api-base:
+  image:
+    name: $AWS_CLI_IMAGE
+    entrypoint: [""]
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: $CI_SERVER_URL
+  before_script:
+    - |
+      set -eu
+      test -n "${AWS_REGION:-}" || { echo "AWS_REGION required"; exit 1; }
+      export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-$AWS_REGION}"
+      oidc_ok=false
+      static_ok=false
+      if [ -n "${AWS_ROLE_ARN:-}" ] && [ -n "${GITLAB_OIDC_TOKEN:-}" ]; then oidc_ok=true; fi
+      if [ -n "${AWS_ACCESS_KEY_ID:-}" ] && [ -n "${AWS_SECRET_ACCESS_KEY:-}" ]; then static_ok=true; fi
+      if [ "$oidc_ok" != true ] && [ "$static_ok" != true ]; then
+        echo "AWS credentials missing"; exit 1
+      fi
+      if [ "$static_ok" = true ]; then :
+      elif [ "$oidc_ok" = true ]; then
+        export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/gitlab_oidc.jwt
+        printf '%s' "$GITLAB_OIDC_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+        export AWS_ROLE_ARN
+        export AWS_ROLE_SESSION_NAME="gitlab-${CI_PIPELINE_ID:-ci}-deploy"
+      fi
+
+.rolling-deploy-script:
+  extends: .aws-gitlab-api-base
+  needs:
+    - job: build
+  script:
+    - |
+      set -eu
+      . devops/aws/ec2/rolling_deploy.sh
+      rolling_deploy_init
+      rolling_deploy_notify_ci
+      if [ -n "${DEPLOY_INSTANCE_IDS:-}" ]; then
+        rolling_deploy_run "${DEPLOY_INSTANCE_IDS}" "${DEPLOY_TARGET_GROUP_ARN:-}" \
+          "${DEPLOY_CONTAINER_NAME}" "${DEPLOY_HOST_PORT}" "${DEPLOY_ENVIRONMENT}"
+        rolling_deploy_archive_logs "${DEPLOY_ENVIRONMENT}" "${DEPLOY_CONTAINER_NAME}"
+      else
+        echo "DEPLOY_INSTANCE_IDS not set — skipping rolling deploy for this job."
+      fi
+
+deploy:preprod:
+  stage: deploy
+  extends: .rolling-deploy-script
+  variables:
+    DEPLOY_ENVIRONMENT: preprod
+    DEPLOY_INSTANCE_IDS: $EC2_PREPROD_INSTANCE_IDS
+    DEPLOY_TARGET_GROUP_ARN: $ALB_PREPROD_TARGET_GROUP_ARN
+    DEPLOY_CONTAINER_NAME: $EC2_DEPLOY_CONTAINER_NAME
+    DEPLOY_HOST_PORT: $EC2_HOST_PORT
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      when: on_success
+    - when: never
+
+deploy:prod:
+  stage: deploy
+  extends: .rolling-deploy-script
+  variables:
+    DEPLOY_ENVIRONMENT: prod
+    DEPLOY_INSTANCE_IDS: $EC2_PROD_INSTANCE_IDS
+    DEPLOY_TARGET_GROUP_ARN: $ALB_PROD_TARGET_GROUP_ARN
+    DEPLOY_CONTAINER_NAME: $EC2_PROD_CONTAINER_NAME
+    DEPLOY_HOST_PORT: $EC2_PROD_HOST_PORT
+  rules:
+    - if: "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH"
+      when: manual
+    - when: never
+
+deploy:rollback:prod:
+  stage: deploy
+  extends: .aws-gitlab-api-base
+  needs:
+    - job: build
+      optional: true
+  variables:
+    DEPLOY_ENVIRONMENT: prod
+    DEPLOY_INSTANCE_IDS: $EC2_PROD_INSTANCE_IDS
+    DEPLOY_TARGET_GROUP_ARN: $ALB_PROD_TARGET_GROUP_ARN
+    DEPLOY_CONTAINER_NAME: $EC2_PROD_CONTAINER_NAME
+    DEPLOY_HOST_PORT: $EC2_PROD_HOST_PORT
+  rules:
+    - if: "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH"
+      when: manual
+    - when: never
+  script:
+    - |
+      set -eu
+      test -n "${EC2_PREVIOUS_IMAGE_TAG:-}" || {
+        echo "Set EC2_PREVIOUS_IMAGE_TAG to the last known good commit SHA (GitLab CI variable)."
+        exit 1
+      }
+      export IMAGE_TAG="${EC2_PREVIOUS_IMAGE_TAG}"
+      export CI_COMMIT_SHORT_SHA="${EC2_PREVIOUS_IMAGE_TAG}"
+      . devops/aws/ec2/rolling_deploy.sh
+      rolling_deploy_init
+      rolling_deploy_run "${EC2_PROD_INSTANCE_IDS}" "${ALB_PROD_TARGET_GROUP_ARN:-}" \
+        "${EC2_PROD_CONTAINER_NAME}" "${EC2_PROD_HOST_PORT}" prod
+      rolling_deploy_archive_logs prod "${EC2_PROD_CONTAINER_NAME}"
+
+cloudwatch:setup:
+  stage: deploy
+  extends: .aws-gitlab-api-base
+  rules:
+    - if: "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH"
+      when: manual
+    - if: '$CI_COMMIT_BRANCH == "dev"'
+      when: manual
+    - when: never
+  script:
+    - |
+      set -eu
+      chmod +x devops/aws/cloudwatch/watch_config.sh
+      args="dashboard_name=${CLOUDWATCH_DASHBOARD_NAME:-aws-ci-prod}"
+      args="$args aws_region=${AWS_REGION}"
+      args="$args cpu_threshold=${CLOUDWATCH_ALARM_CPU_THRESHOLD:-80}"
+      args="$args http_5xx_threshold=${CLOUDWATCH_ALARM_5XX_THRESHOLD:-5}"
+      args="$args cpu_instance_ids=${EC2_PROD_INSTANCE_IDS}"
+      if [ -n "${ALB_ARN:-}" ]; then args="$args alb_arn=${ALB_ARN}"; fi
+      if [ -n "${ALB_PROD_TARGET_GROUP_ARN:-}" ]; then
+        args="$args alb_target_group_arn=${ALB_PROD_TARGET_GROUP_ARN}"
+      fi
+      if [ -n "${CLOUDWATCH_ALARM_SNS_TOPIC_ARN:-}" ]; then
+        args="$args alarm_sns_topic_arn=${CLOUDWATCH_ALARM_SNS_TOPIC_ARN}"
+      fi
+      sh devops/aws/cloudwatch/watch_config.sh $args

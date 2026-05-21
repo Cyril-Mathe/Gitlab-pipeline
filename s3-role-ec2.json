@@ -1,0 +1,40 @@
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "ArchiveDeployLogs",
+            "Effect": "Allow",
+            "Action": [
+                "s3:PutObject",
+                "s3:AbortMultipartUpload"
+            ],
+            "Resource": "arn:aws:s3:::${S3_LOG_BUCKET}/*"
+        },
+        {
+            "Sid": "ArchiveListBucketOptional",
+            "Effect": "Allow",
+            "Action": "s3:ListBucket",
+            "Resource": "arn:aws:s3:::gitlab-ci-bucket-440473053869-eu-west-3-an",
+            "Condition": {
+                "StringLike": {
+                    "s3:prefix": [
+                        "preprod/*",
+                        "prod/*"
+                    ]
+                }
+            }
+        },
+        {
+            "Sid": "FinOpsS3Logs",
+            "Effect": "Allow",
+            "Action": [
+                "s3:ListBucket",
+                "s3:GetObject",
+                "s3:DeleteObject"
+            ],
+            "Resource": [
+                "arn:aws:s3:::${S3_LOG_BUCKET}/*"
+            ]
+        }
+    ]
+}

@@ -1,0 +1,29 @@
+finops:cleanup:
+  stage: deploy
+  extends: .aws-gitlab-api-base
+  rules:
+    - if: "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH"
+      when: manual
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: manual
+    - when: never
+  script:
+    - |
+      set -eu
+      chmod +x \
+        devops/aws/finops-cleanup.sh \
+        devops/aws/ecr/prune_image.sh \
+        devops/aws/s3/prune_logs.sh \
+        devops/aws/cloudwatch/logs_retention.sh
+      sh devops/aws/finops-cleanup.sh \
+        dry_run="${FINOPS_DRY_RUN:-true}" \
+        confirm="${FINOPS_CONFIRM:-}" \
+        aws_region="${AWS_REGION}" \
+        ecr_repository_namespace="${ECR_REPOSITORY_NAMESPACE}" \
+        ecr_keep_count="${FINOPS_ECR_KEEP_COUNT:-10}" \
+        ecr_delete_untagged="${FINOPS_ECR_DELETE_UNTAGGED:-true}" \
+        s3_bucket="${S3_LOG_BUCKET:-}" \
+        s3_retention_days="${FINOPS_S3_RETENTION_DAYS:-30}" \
+        s3_environments="${FINOPS_S3_ENVIRONMENTS:-preprod,prod}" \
+        cloudwatch_log_group="${CI_CLOUDWATCH_LOG_GROUP}" \
+        cloudwatch_retention_days="${FINOPS_LOG_RETENTION_DAYS:-14}"
